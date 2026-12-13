@@ -41,7 +41,7 @@ from sqlfluff.core.linter.linted_file import (
 )
 from sqlfluff.core.linter.linting_result import LintingResult
 from sqlfluff.core.linter.patch import generate_source_patches, merge_source_patches
-from sqlfluff.core.parser import Lexer, Parser
+from sqlfluff.core.parser import Lexer, Parser, PyLexer
 from sqlfluff.core.parser.segments.base import BaseSegment, SourceFix
 from sqlfluff.core.plugin.host import is_main_process
 from sqlfluff.core.rules import BaseRule, RulePack, get_ruleset
@@ -529,6 +529,37 @@ class Linter:
             # too), so it doesn't hold this tree alive into the next file.
             forget_walk_index()
 
+    @staticmethod
+    def _reparse_failed_fix(
+        tree: BaseSegment, config: FluffConfig, fname: Optional[str]
+    ) -> Optional[BaseSegment]:
+        """Retry a failed grammar match using the fixed text, not rule-built types."""
+        # Re-lexing cannot reconstruct template markers or source-only edits.
+        if tree.is_templated or tree.source_fixes:
+            return None
+
+        # Keep the original source positions when rebuilding the tree. If a
+        # fix joined or split tokens, we cannot map them back one-to-one.
+        leaves = [
+            seg
+            for seg in tree.raw_segments
+            if not seg.is_meta or seg.is_type("end_of_file")
+        ]
+        try:
+            tokens, errors = PyLexer(config=config).lex(tree.raw)
+            if errors or [t.raw for t in tokens] != [s.raw for s in leaves]:
+                return None
+            for token, leaf in zip(tokens, leaves):
+                token.pos_marker = leaf.pos_marker
+            # Use Python for this fallback: native tokens cache the positions
+            # of the newly lexed string, not those of the original source.
+            parsed = Parser(config=config).parse(tokens, fname=fname)
+        except (SQLLexError, SQLParseError):
+            return None
+        if not parsed or "unparsable" in parsed.descendant_type_set:
+            return None
+        return parsed
+
     @classmethod
     def _lint_fix_parsed(
         cls,
@@ -759,6 +790,23 @@ class Linter:
                                     max_parse_nodes=config.get("max_parse_nodes"),
                                     use_rust_parser=config.rust_parser_enabled(),
                                 )
+
+                                # A rule removing quotes cannot know the identifier
+                                # type the grammar will assign. Don't retry structural
+                                # edits: even a parseable rewrite may change meaning.
+                                if not _valid and all(
+                                    fix.edit_type == "replace"
+                                    and fix.anchor.is_type("quoted_identifier")
+                                    and fix.edit
+                                    and len(fix.edit) == 1
+                                    and fix.edit[0].is_type("naked_identifier")
+                                    for fix in fixes
+                                ):
+                                    reparsed = cls._reparse_failed_fix(
+                                        new_tree, config, fname
+                                    )
+                                    if reparsed is not None:
+                                        new_tree, _valid = reparsed, True
 
                                 # Check for infinite loops. We use a combination of the
                                 # fixed templated file and the list of source fixes to

@@ -695,3 +695,45 @@ def test__position_segments_reuses_unparented_segment_with_same_position():
     )
     assert positioned_parented[0] is not stmt
     assert stmt.get_parent()[0] is tree
+
+
+@pytest.mark.parametrize("dialect,quote", [("snowflake", '"'), ("flink", "`")])
+def test__fix__relex_unquoted_function_name(dialect, quote):
+    """RF06's replacement is an identifier, but the grammar expects a word."""
+    linter = Linter(dialect=dialect, rules=["RF06"])
+    sql = f"SELECT {quote}MYFUN{quote}(1) FROM t;\n"
+    expected = "SELECT MYFUN(1) FROM t;\n"
+    linted = linter.lint_string(sql, fix=True)
+    assert linted.fix_string() == (expected, True)
+    # Subsequent rules must see the same types as a fresh parse, but positions
+    # still refer to the original source, including the removed quotes.
+    reparsed = linter.parse_string(expected)
+    assert not reparsed.violations
+    assert linted.tree.to_tuple(show_raw=True) == reparsed.tree.to_tuple(show_raw=True)
+    table = next(seg for seg in linted.tree.raw_segments if seg.raw == "t")
+    assert table.pos_marker.source_slice.start == sql.index("t")
+    assert not linter.lint_string(expected).violations
+
+
+@pytest.mark.parametrize("sql", ["SELECT {{ 1 }}", "SELECT 1 FROM", "SELECT @@@"])
+def test__fix__reparse_declines_templated_or_invalid_sql(sql):
+    """Retrying must not lose template markers or accept a lex or parse failure."""
+    linter = Linter(dialect="ansi")
+    tree = linter.parse_string(sql).tree
+    assert linter._reparse_failed_fix(tree, linter.config, None) is None
+
+
+def test__fix__reparse_observes_parse_limits():
+    """A failed fallback parse must leave the fix unapplied."""
+    tree = Linter(dialect="ansi").parse_string("SELECT 1").tree
+    config = FluffConfig(overrides={"dialect": "ansi", "max_parse_nodes": 1})
+    assert Linter._reparse_failed_fix(tree, config, None) is None
+
+
+def test__fix__do_not_retry_structural_edits():
+    """A parseable ST07 rewrite can lose the inequality in an ASOF join."""
+    sql = (
+        'SELECT t.symbol FROM trades AS t ASOF JOIN prices AS p USING (symbol, "when");'
+    )
+    linter = Linter(dialect="duckdb", rules=["ST07"])
+    assert linter.lint_string(sql, fix=True).fix_string() == (sql, False)
